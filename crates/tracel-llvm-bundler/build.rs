@@ -7,23 +7,28 @@ mod build_support {
     pub mod checksums {
         include!("src/build_support/checksums.rs");
     }
+    pub mod sidecar {
+        include!("src/build_support/sidecar.rs");
+    }
 }
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
 use std::fs::{File, create_dir_all};
 
 type AnyResult<T> = Result<T>;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=DOCS_RS");
+    println!("cargo:rerun-if-env-changed={TRACEL_LLVM_PATH_ENV}");
+    println!("cargo:rerun-if-env-changed=TRACEL_LLVM_BUNDLER_SKIP_CHECKSUM_DOWNLOAD");
+
     // docs.rs does not need native LLVM setup.
     // https://docs.rs/about/builds#detecting-docsrs
     if std::env::var_os("DOCS_RS").is_some() {
         return;
     }
 
-    // in xtask mode we skip the bundler installation alltogether
+    // in xtask mode we skip the bundler installation altogether
     if std::env::var_os("CARGO_FEATURE_XTASK").is_some() {
         println!("cargo:warning=xtask mode enabled, skipping bundle installation.");
         return;
@@ -55,32 +60,108 @@ impl Drop for RollbackDir {
     }
 }
 
-#[derive(Deserialize)]
-struct Sidecar {
-    archive_sha256: String,
-    content_sha256: String,
+fn curl_executable() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            let builtin = PathBuf::from(system_root).join("System32").join("curl.exe");
+            if builtin.is_file() {
+                return builtin;
+            }
+        }
+        PathBuf::from("curl.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("curl")
+    }
 }
 
-/// Download (overwriting) to a path.
+fn temp_download_path(dest: &Path) -> PathBuf {
+    let mut name = dest
+        .file_name()
+        .map(OsString::from)
+        .unwrap_or_else(|| OsString::from("download"));
+    name.push(format!(".part.{}", std::process::id()));
+    dest.with_file_name(name)
+}
+
+/// Download (overwriting) to a path using the system `curl` binary.
 fn download_to_path(url: &str, dest: &Path) -> AnyResult<()> {
-    let req = ureq::get(url).call().unwrap();
-    let mut resp = req.into_body();
     if let Some(parent) = dest.parent() {
         create_dir_all(parent)?;
     }
-    let mut f = File::create(dest)?;
-    std::io::copy(&mut resp.as_reader(), &mut f)?;
+
+    let part = temp_download_path(dest);
+    let curl = curl_executable();
+    let output = Command::new(&curl)
+        .args(["--fail", "--silent", "--show-error", "--location", "--retry", "3"])
+        .arg("--output")
+        .arg(&part)
+        .arg(url)
+        .output()
+        .map_err(|err| {
+            let _ = fs::remove_file(&part);
+            if err.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!(
+                    "`{}` was not found in PATH; install `curl` or set {TRACEL_LLVM_PATH_ENV} to a pre-installed LLVM directory",
+                    curl.display()
+                )
+            } else {
+                anyhow::Error::new(err)
+                    .context(format!("failed to spawn `{}`", curl.display()))
+            }
+        })?;
+
+    if !output.status.success() {
+        let _ = fs::remove_file(&part);
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if stderr.is_empty() {
+            bail!(
+                "`{}` failed for `{url}` (exit status: {})",
+                curl.display(),
+                output.status
+            );
+        }
+        bail!(
+            "`{}` failed for `{url}` (exit status: {}): {}",
+            curl.display(),
+            output.status,
+            stderr
+        );
+    }
+
+    if dest.exists() {
+        fs::remove_file(dest)?;
+    }
+    fs::rename(&part, dest).with_context(|| {
+        let _ = fs::remove_file(&part);
+        format!("moving downloaded file to {}", dest.display())
+    })?;
     Ok(())
 }
 
 pub fn bundle_cache() -> AnyResult<()> {
+    // 0a) Explicit pre-installed LLVM directory override?
+    if let Some(custom_path) = std::env::var_os(TRACEL_LLVM_PATH_ENV).filter(|val| !val.is_empty())
+    {
+        let custom_path = PathBuf::from(custom_path);
+        if !custom_path.is_dir() {
+            bail!(
+                "{TRACEL_LLVM_PATH_ENV} does not point to an existing directory: {}",
+                custom_path.display()
+            );
+        }
+        return Ok(());
+    }
+
     let env = Environment::current();
     let llvm_path = llvm_path()?;
 
     let sentinel = env.sentinel_path(&llvm_path);
     println!("cargo:rerun-if-changed={}", sentinel.display());
 
-    // 0) Already installed?
+    // 0b) Already installed?
     if sentinel.exists() {
         return Ok(());
     }
@@ -93,7 +174,6 @@ pub fn bundle_cache() -> AnyResult<()> {
     let rollback = RollbackDir::new(llvm_path.clone());
 
     // 2) Download and parse checksums sidecar
-
     let skip_download = std::env::var_os("TRACEL_LLVM_BUNDLER_SKIP_CHECKSUM_DOWNLOAD").is_some();
 
     let checksum_path = env.checksum_cache_path()?;
@@ -106,13 +186,10 @@ pub fn bundle_cache() -> AnyResult<()> {
         );
     }
 
-    let mut sidecar_text = fs::read_to_string(&checksum_path)
+    let sidecar_text = fs::read_to_string(&checksum_path)
         .with_context(|| format!("reading {}", checksum_path.display()))?;
-    if sidecar_text.starts_with('\u{FEFF}') {
-        sidecar_text = sidecar_text.trim_start_matches('\u{FEFF}').to_string();
-    }
-    let sidecar: Sidecar =
-        serde_json::from_str(&sidecar_text).with_context(|| "parsing checksum sidecar JSON")?;
+    let sidecar = build_support::sidecar::parse_sidecar(&sidecar_text)
+        .with_context(|| "parsing checksum sidecar JSON")?;
 
     // 3) Download bundle if required / verify archive checksum
     let archive_path = env.artifact_cache_path()?;

@@ -10,6 +10,7 @@ const TRACEL_LLVM_CACHE_DIRECTORY_NAME: &str = "tracel";
 const TRACEL_LLVM_CACHE_PREFIX: &str = "tracel-llvm";
 const TRACEL_LLVM_ARTIFACT_BASE_URL: &str =
     "https://github.com/tracel-ai/tracel-llvm/releases/download";
+pub const TRACEL_LLVM_PATH_ENV: &str = "TRACEL_LLVM_PATH";
 pub const TRACEL_LLVM_VERSION: &str = "23.1.0";
 pub const TRACEL_LLVM_RELEASE_NUMBER: &str = "4";
 pub const TRACEL_LLVM_FULL_VERSION: &str =
@@ -181,6 +182,13 @@ pub fn llvm_version() -> String {
 }
 
 pub fn llvm_path() -> ConfigResult<PathBuf> {
+    resolve_llvm_path(std::env::var_os(TRACEL_LLVM_PATH_ENV))
+}
+
+fn resolve_llvm_path(override_path: Option<OsString>) -> ConfigResult<PathBuf> {
+    if let Some(path) = override_path.filter(|val| !val.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
     let directory = format!("{TRACEL_LLVM_CACHE_PREFIX}-{TRACEL_LLVM_FULL_VERSION}");
     data_local_dir()
         .map(|p| p.join(TRACEL_LLVM_CACHE_DIRECTORY_NAME).join(directory))
@@ -465,5 +473,18 @@ mod tests {
 
         assert_eq!(args[0], OsString::from(format!("-I{includedir}")));
         assert!(args.iter().any(|a| a == "-fno-exceptions"));
+    }
+
+    #[test]
+    fn override_path_takes_precedence_over_cache_dir() {
+        let resolved = resolve_llvm_path(Some(OsString::from("/opt/custom-llvm"))).unwrap();
+        assert_eq!(resolved, PathBuf::from("/opt/custom-llvm"));
+    }
+
+    #[test]
+    fn empty_override_path_falls_back_to_cache_dir() {
+        let resolved = resolve_llvm_path(Some(OsString::new())).unwrap();
+        let default = resolve_llvm_path(None).unwrap();
+        assert_eq!(resolved, default);
     }
 }
