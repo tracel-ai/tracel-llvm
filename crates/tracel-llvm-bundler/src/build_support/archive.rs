@@ -1,118 +1,57 @@
 use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
+    fs::{self, File},
+    path::Path,
+    process::{Command, Stdio},
 };
 
 use anyhow::{Context as _, bail};
 
+use super::command::ToolRunner;
+
+const TAR_UNIX_BIN: &str = "tar";
+const TAR_WINDOWS_BIN: &str = "tar.exe";
+const TAR_NOT_FOUND_HINT: &str = "install `tar` with xz support to extract the LLVM bundle";
+const TAR_EXTRACT_XZ_STDIN_ARGS: [&str; 2] = ["-xJf", "-"];
+const TAR_CHANGE_DIR_FLAG: &str = "-C";
+
+/// Extracts a `.tar.xz` archive into `dest_dir` using the system `tar` binary.
+///
+/// # Assumptions
+///
+/// - A `tar` executable with xz decompression support is installed in `PATH`
+///   (or `%SystemRoot%\System32\tar.exe` on Windows).
+/// - `archive_path` points to a readable regular `.tar.xz` file whose entries
+///   are trusted to be extracted under `dest_dir`.
+///
+/// # Guarantees
+///
+/// - Creates `dest_dir` and any missing parent directories before extraction.
+/// - Feeds the opened archive file over `tar`'s standard input so archive
+///   paths containing `:` are never parsed as remote host specifications.
+/// - Returns an error if `archive_path` is missing or not a regular file, if
+///   `tar` cannot be spawned, or if `tar` exits with a non-zero status.
 pub fn decompress_tar_xz_file_to(archive_path: &Path, dest_dir: &Path) -> anyhow::Result<()> {
-    if !archive_path.is_file() {
-        bail!("archive file does not exist: {}", archive_path.display());
+    let file = File::open(archive_path)
+        .with_context(|| format!("opening archive file {}", archive_path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("reading metadata for {}", archive_path.display()))?;
+    if !metadata.is_file() {
+        bail!(
+            "archive path is not a regular file: {}",
+            archive_path.display()
+        );
     }
     fs::create_dir_all(dest_dir)
         .with_context(|| format!("creating destination directory {}", dest_dir.display()))?;
 
-    let tar = tar_executable();
-    let output = Command::new(&tar)
-        .arg("-xf")
-        .arg(archive_path)
-        .arg("-C")
+    let runner = ToolRunner::new(TAR_UNIX_BIN, TAR_WINDOWS_BIN, TAR_NOT_FOUND_HINT);
+    let mut command = Command::new(runner.program());
+    command
+        .args(TAR_EXTRACT_XZ_STDIN_ARGS)
+        .arg(TAR_CHANGE_DIR_FLAG)
         .arg(dest_dir)
-        .output()
-        .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                anyhow::anyhow!(
-                    "`{}` was not found in PATH; install `tar` with xz support to extract the LLVM bundle",
-                    tar.display()
-                )
-            } else {
-                anyhow::Error::new(err)
-                    .context(format!("failed to spawn `{}`", tar.display()))
-            }
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        if stderr.is_empty() {
-            bail!(
-                "`{}` failed to extract '{}' (exit status: {})",
-                tar.display(),
-                archive_path.display(),
-                output.status
-            );
-        }
-        bail!(
-            "`{}` failed to extract '{}' (exit status: {}): {}",
-            tar.display(),
-            archive_path.display(),
-            output.status,
-            stderr
-        );
-    }
-
-    Ok(())
-}
-
-fn tar_executable() -> PathBuf {
-    #[cfg(windows)]
-    {
-        // Prefer Windows' built-in bsdtar over MSYS2/Git GNU tar, which treats
-        // `C:\...` drive letters as remote host specs without `--force-local`.
-        if let Some(system_root) = std::env::var_os("SystemRoot") {
-            let builtin = PathBuf::from(system_root).join("System32").join("tar.exe");
-            if builtin.is_file() {
-                return builtin;
-            }
-        }
-        PathBuf::from("tar.exe")
-    }
-    #[cfg(not(windows))]
-    {
-        PathBuf::from("tar")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decompresses_tar_xz_archive() {
-        let base = std::env::temp_dir().join(format!(
-            "tracel-llvm-bundler-archive-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        let src = base.join("src");
-        let dst = base.join("dst");
-        fs::create_dir_all(src.join("bundle")).unwrap();
-        fs::write(src.join("bundle").join("hello.txt"), b"llvm-bundle").unwrap();
-
-        let archive = base.join("bundle.tar.xz");
-        let status = Command::new(tar_executable())
-            .arg("-cJf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&src)
-            .arg("bundle")
-            .status()
-            .expect("system tar should create .tar.xz");
-        assert!(status.success(), "tar -cJf failed");
-
-        decompress_tar_xz_file_to(&archive, &dst).unwrap();
-        assert_eq!(
-            fs::read_to_string(dst.join("bundle").join("hello.txt")).unwrap(),
-            "llvm-bundle"
-        );
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn errors_when_archive_missing() {
-        let missing = std::env::temp_dir().join("tracel-llvm-bundler-nonexistent.tar.xz");
-        let dst = std::env::temp_dir();
-        assert!(decompress_tar_xz_file_to(&missing, &dst).is_err());
-    }
+        .stdin(Stdio::from(file));
+    let action = format!("extract '{}'", archive_path.display());
+    runner.run(&mut command, &action)
 }

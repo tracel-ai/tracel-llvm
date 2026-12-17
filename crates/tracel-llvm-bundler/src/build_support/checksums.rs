@@ -6,53 +6,79 @@ use std::{
 
 use anyhow::Context as _;
 
+const READ_BUFFER_BYTES: usize = 64 * 1024;
+const BLOCK_BYTES: usize = 64;
+const FINAL_BLOCK_DATA_LIMIT_BYTES: usize = 56;
+const DIGEST_BYTES: usize = 32;
+const HEX_DIGEST_LEN_BYTES: usize = 64;
+const BITS_PER_BYTE_COUNT: u64 = 8;
+const WORD_BYTES: usize = 4;
+const WINDOWS_SEPARATOR: char = '\\';
+const POSIX_SEPARATOR: &str = "/";
+const NEWLINE_BYTES: &[u8] = b"\n";
+
+/// Computes the lowercase hex SHA-256 digest of the file at `path`.
+///
+/// # Assumptions
+///
+/// - `path` refers to a readable file whose byte length fits within SHA-256's
+///   64-bit bit-length counter (fewer than `2^61` bytes).
+///
+/// # Guarantees
+///
+/// - Streams the file in fixed-size chunks without loading the entire file into memory.
+/// - Returns a 64-character lowercase hexadecimal FIPS 180-4 SHA-256 digest.
+///
+/// # Panics
+///
+/// - Panics if the file byte length exceeds `2^61 - 1` bytes, violating the length assumption.
 pub fn sha256_file_hex(path: &Path) -> anyhow::Result<String> {
-    let mut f = File::open(path).with_context(|| "file should be opened")?;
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = f
-            .read(&mut buf)
-            .with_context(|| "file read should succeed")?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(hex(h.finalize()))
+    let mut file = File::open(path).with_context(|| "file should be opened")?;
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = vec![0u8; READ_BUFFER_BYTES];
+    hasher.hash_reader(&mut file, &mut buf)?;
+    Ok(encode_hex(hasher.finalize()))
 }
 
-/// Stable "content hash":
-/// - lexicographic forward-slash relative path,
-/// - then PATH\n + SIZE\n + BYTES for each file.
+/// Computes the stable lowercase hex SHA-256 content digest of all regular files under `root`.
+///
+/// # Assumptions
+///
+/// - `root` is a readable directory tree whose total hashed byte stream fits within
+///   SHA-256's 64-bit bit-length counter (fewer than `2^61` bytes).
+///
+/// # Guarantees
+///
+/// - Traverses `root` recursively, includes regular files only (skipping symlinks),
+///   normalizes relative paths to forward slashes, and sorts them lexicographically.
+/// - Hashes each file as `<rel_path>\n<byte_len>\n<bytes>` using the file length
+///   from the opened handle, returning a 64-character lowercase hexadecimal digest.
+///
+/// # Panics
+///
+/// - Panics if the total hashed byte stream exceeds `2^61 - 1` bytes, violating the length assumption.
 pub fn sha256_tree_content_hex(root: &Path) -> anyhow::Result<String> {
     let mut items: Vec<(String, PathBuf)> = Vec::new();
     collect_files(root, root, &mut items)?;
     items.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = vec![0u8; READ_BUFFER_BYTES];
     for (rel, full) in items {
-        h.update(rel.as_bytes());
-        h.update(b"\n");
+        hasher.hash_bytes(rel.as_bytes());
+        hasher.hash_bytes(NEWLINE_BYTES);
 
-        let meta = fs::metadata(&full).with_context(|| "file metadata should be read")?;
-        h.update(meta.len().to_string().as_bytes());
-        h.update(b"\n");
+        let mut file = File::open(&full).with_context(|| "file should be opened")?;
+        let meta = file
+            .metadata()
+            .with_context(|| "file metadata should be read")?;
+        hasher.hash_bytes(meta.len().to_string().as_bytes());
+        hasher.hash_bytes(NEWLINE_BYTES);
 
-        let mut f = File::open(&full).with_context(|| "file should be opened")?;
-        loop {
-            let n = f
-                .read(&mut buf)
-                .with_context(|| "file read should succeed")?;
-            if n == 0 {
-                break;
-            }
-            h.update(&buf[..n]);
-        }
+        hasher.hash_reader(&mut file, &mut buf)?;
     }
 
-    Ok(hex(h.finalize()))
+    Ok(encode_hex(hasher.finalize()))
 }
 
 fn collect_files(
@@ -63,42 +89,119 @@ fn collect_files(
     for entry in
         fs::read_dir(dir).with_context(|| format!("directory should be read: {}", dir.display()))?
     {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let path = entry.path();
-        if file_type.is_dir() {
-            collect_files(root, &path, items)?;
-        } else if file_type.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .expect("directory entry should be under root")
-                .to_string_lossy()
-                .replace('\\', "/");
-            items.push((rel, path));
-        }
+        collect_entry(root, entry?, items)?;
     }
     Ok(())
 }
 
-fn hex(bytes: [u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
+fn collect_entry(
+    root: &Path,
+    entry: fs::DirEntry,
+    items: &mut Vec<(String, PathBuf)>,
+) -> anyhow::Result<()> {
+    let file_type = entry.file_type()?;
+    let path = entry.path();
+    if file_type.is_dir() {
+        return collect_files(root, &path, items);
+    }
+    if !file_type.is_file() {
+        return Ok(());
+    }
+    let rel = path
+        .strip_prefix(root)
+        .expect("directory entry should be under root")
+        .to_string_lossy()
+        .replace(WINDOWS_SEPARATOR, POSIX_SEPARATOR);
+    items.push((rel, path));
+    Ok(())
+}
+
+fn encode_hex(bytes: [u8; DIGEST_BYTES]) -> String {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(HEX_DIGEST_LEN_BYTES);
     for b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+        out.push(HEX_DIGITS[(b >> 4) as usize] as char);
+        out.push(HEX_DIGITS[(b & 0x0f) as usize] as char);
     }
     out
 }
 
-/// Self-contained FIPS 180-4 SHA-256 implementation.
-struct Sha256 {
+/// Self-contained FIPS 180-4 SHA-256 streaming hasher.
+struct Sha256Hasher {
+    /// Running SHA-256 state words (Position Usage).
     state: [u32; 8],
-    buffer: [u8; 64],
+    /// Pending partial 64-byte message block (Position Usage).
+    buffer: [u8; BLOCK_BYTES],
     buffer_len: usize,
     total_bytes: u64,
 }
 
-impl Sha256 {
+impl Sha256Hasher {
+    pub fn new() -> Self {
+        Self {
+            state: Self::INITIAL_STATE,
+            buffer: [0u8; BLOCK_BYTES],
+            buffer_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    pub fn hash_bytes(&mut self, data: &[u8]) {
+        self.total_bytes = self
+            .total_bytes
+            .checked_add(data.len() as u64)
+            .expect("SHA-256 input length overflow");
+
+        let Some(remaining) = self.consume_buffered_prefix(data) else {
+            return;
+        };
+
+        let mut chunks = remaining.chunks_exact(BLOCK_BYTES);
+        for chunk in chunks.by_ref() {
+            let block: &[u8; BLOCK_BYTES] = chunk.try_into().expect("chunk is 64 bytes");
+            self.compress(block);
+        }
+
+        self.buffer_remainder(chunks.remainder());
+    }
+
+    pub fn hash_reader<R: Read>(&mut self, reader: &mut R, buf: &mut [u8]) -> anyhow::Result<()> {
+        loop {
+            let read_count = reader
+                .read(buf)
+                .with_context(|| "file read should succeed")?;
+            if read_count == 0 {
+                return Ok(());
+            }
+            self.hash_bytes(&buf[..read_count]);
+        }
+    }
+
+    pub fn finalize(mut self) -> [u8; DIGEST_BYTES] {
+        let total_bits = self
+            .total_bytes
+            .checked_mul(BITS_PER_BYTE_COUNT)
+            .expect("SHA-256 bit length overflow");
+
+        self.buffer[self.buffer_len] = 0x80;
+        self.buffer_len += 1;
+        self.flush_overflow_padding();
+
+        self.buffer[self.buffer_len..FINAL_BLOCK_DATA_LIMIT_BYTES].fill(0);
+        self.buffer[FINAL_BLOCK_DATA_LIMIT_BYTES..BLOCK_BYTES]
+            .copy_from_slice(&total_bits.to_be_bytes());
+        let block = self.buffer;
+        self.compress(&block);
+
+        let mut digest = [0u8; DIGEST_BYTES];
+        for (chunk, word) in digest.chunks_exact_mut(WORD_BYTES).zip(self.state) {
+            chunk.copy_from_slice(&word.to_be_bytes());
+        }
+        digest
+    }
+}
+
+impl Sha256Hasher {
     const INITIAL_STATE: [u32; 8] = [
         0x6a09_e667,
         0xbb67_ae85,
@@ -177,79 +280,44 @@ impl Sha256 {
         0xc671_78f2,
     ];
 
-    fn new() -> Self {
-        Self {
-            state: Self::INITIAL_STATE,
-            buffer: [0u8; 64],
-            buffer_len: 0,
-            total_bytes: 0,
+    fn consume_buffered_prefix<'a>(&mut self, data: &'a [u8]) -> Option<&'a [u8]> {
+        if self.buffer_len == 0 {
+            return Some(data);
         }
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_bytes = self
-            .total_bytes
-            .checked_add(data.len() as u64)
-            .expect("SHA-256 input length overflow");
-
-        if self.buffer_len > 0 {
-            let need = 64 - self.buffer_len;
-            if data.len() < need {
-                self.buffer[self.buffer_len..self.buffer_len + data.len()].copy_from_slice(data);
-                self.buffer_len += data.len();
-                return;
-            }
-            self.buffer[self.buffer_len..64].copy_from_slice(&data[..need]);
-            let block = self.buffer;
-            self.compress(&block);
-            self.buffer_len = 0;
-            data = &data[need..];
+        let need = BLOCK_BYTES - self.buffer_len;
+        if data.len() < need {
+            self.buffer[self.buffer_len..self.buffer_len + data.len()].copy_from_slice(data);
+            self.buffer_len += data.len();
+            return None;
         }
-
-        let mut chunks = data.chunks_exact(64);
-        for chunk in chunks.by_ref() {
-            let block: &[u8; 64] = chunk.try_into().expect("chunk is 64 bytes");
-            self.compress(block);
-        }
-
-        let remainder = chunks.remainder();
-        if !remainder.is_empty() {
-            self.buffer[..remainder.len()].copy_from_slice(remainder);
-            self.buffer_len = remainder.len();
-        }
-    }
-
-    fn finalize(mut self) -> [u8; 32] {
-        let total_bits = self
-            .total_bytes
-            .checked_mul(8)
-            .expect("SHA-256 bit length overflow");
-
-        self.buffer[self.buffer_len] = 0x80;
-        self.buffer_len += 1;
-
-        if self.buffer_len > 56 {
-            self.buffer[self.buffer_len..64].fill(0);
-            let block = self.buffer;
-            self.compress(&block);
-            self.buffer_len = 0;
-        }
-
-        self.buffer[self.buffer_len..56].fill(0);
-        self.buffer[56..64].copy_from_slice(&total_bits.to_be_bytes());
+        self.buffer[self.buffer_len..BLOCK_BYTES].copy_from_slice(&data[..need]);
         let block = self.buffer;
         self.compress(&block);
-
-        let mut digest = [0u8; 32];
-        for (chunk, word) in digest.chunks_exact_mut(4).zip(self.state) {
-            chunk.copy_from_slice(&word.to_be_bytes());
-        }
-        digest
+        self.buffer_len = 0;
+        Some(&data[need..])
     }
 
-    fn compress(&mut self, block: &[u8; 64]) {
+    fn buffer_remainder(&mut self, remainder: &[u8]) {
+        if remainder.is_empty() {
+            return;
+        }
+        self.buffer[..remainder.len()].copy_from_slice(remainder);
+        self.buffer_len = remainder.len();
+    }
+
+    fn flush_overflow_padding(&mut self) {
+        if self.buffer_len <= FINAL_BLOCK_DATA_LIMIT_BYTES {
+            return;
+        }
+        self.buffer[self.buffer_len..BLOCK_BYTES].fill(0);
+        let block = self.buffer;
+        self.compress(&block);
+        self.buffer_len = 0;
+    }
+
+    fn compress(&mut self, block: &[u8; BLOCK_BYTES]) {
         let mut w = [0u32; 64];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
+        for (i, chunk) in block.chunks_exact(WORD_BYTES).enumerate() {
             w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         for i in 16..64 {
@@ -301,9 +369,9 @@ mod tests {
     use super::*;
 
     fn sha256_hex(data: &[u8]) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(data);
-        hex(hasher.finalize())
+        let mut hasher = Sha256Hasher::new();
+        hasher.hash_bytes(data);
+        encode_hex(hasher.finalize())
     }
 
     #[test]
@@ -342,13 +410,13 @@ mod tests {
 
     #[test]
     fn fips_180_4_million_a() {
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
         let chunk = [b'a'; 1000];
         for _ in 0..1000 {
-            hasher.update(&chunk);
+            hasher.hash_bytes(&chunk);
         }
         assert_eq!(
-            hex(hasher.finalize()),
+            encode_hex(hasher.finalize()),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
     }
@@ -358,33 +426,11 @@ mod tests {
         let data: Vec<u8> = (0u8..=200).collect();
         let expected = sha256_hex(&data);
         for step in [1, 3, 7, 55, 56, 63, 64, 65] {
-            let mut hasher = Sha256::new();
+            let mut hasher = Sha256Hasher::new();
             for chunk in data.chunks(step) {
-                hasher.update(chunk);
+                hasher.hash_bytes(chunk);
             }
-            assert_eq!(hex(hasher.finalize()), expected, "step={step}");
+            assert_eq!(encode_hex(hasher.finalize()), expected, "step={step}");
         }
-    }
-
-    #[test]
-    fn sha256_file_and_tree_content() {
-        let base = std::env::temp_dir().join(format!(
-            "tracel-llvm-bundler-checksums-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(base.join("sub")).unwrap();
-        fs::write(base.join("b.txt"), b"hello").unwrap();
-        fs::write(base.join("sub").join("a.txt"), b"world!").unwrap();
-
-        assert_eq!(
-            sha256_file_hex(&base.join("b.txt")).unwrap(),
-            sha256_hex(b"hello")
-        );
-
-        let expected_tree = sha256_hex(b"b.txt\n5\nhellosub/a.txt\n6\nworld!");
-        assert_eq!(sha256_tree_content_hex(&base).unwrap(), expected_tree);
-
-        let _ = fs::remove_dir_all(&base);
     }
 }

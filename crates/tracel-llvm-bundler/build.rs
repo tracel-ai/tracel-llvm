@@ -7,133 +7,130 @@ mod build_support {
     pub mod checksums {
         include!("src/build_support/checksums.rs");
     }
+    pub mod command {
+        include!("src/build_support/command.rs");
+    }
     pub mod sidecar {
         include!("src/build_support/sidecar.rs");
     }
 }
 
 use anyhow::{Context, Result, bail};
+use build_support::command::ToolRunner;
+use build_support::sidecar::Sidecar;
 use std::fs::{File, create_dir_all};
 
 type AnyResult<T> = Result<T>;
 
+const DOCS_RS_ENV: &str = "DOCS_RS";
+const CARGO_FEATURE_XTASK_ENV: &str = "CARGO_FEATURE_XTASK";
+const SKIP_CHECKSUM_DOWNLOAD_ENV: &str = "TRACEL_LLVM_BUNDLER_SKIP_CHECKSUM_DOWNLOAD";
+const DEFAULT_DOWNLOAD_NAME: &str = "download";
+const STAGING_DIR_PREFIX: &str = ".tracel-llvm-staging-";
+const CURL_UNIX_BIN: &str = "curl";
+const CURL_WINDOWS_BIN: &str = "curl.exe";
+const CURL_NOT_FOUND_HINT: &str =
+    "install `curl` or set TRACEL_LLVM_PATH to a pre-installed LLVM directory";
+const CURL_DOWNLOAD_ARGS: [&str; 6] = [
+    "--fail",
+    "--silent",
+    "--show-error",
+    "--location",
+    "--retry",
+    "3",
+];
+const CURL_OUTPUT_FLAG: &str = "--output";
+
 fn main() {
-    println!("cargo:rerun-if-env-changed=DOCS_RS");
+    println!("cargo:rerun-if-env-changed={DOCS_RS_ENV}");
     println!("cargo:rerun-if-env-changed={TRACEL_LLVM_PATH_ENV}");
-    println!("cargo:rerun-if-env-changed=TRACEL_LLVM_BUNDLER_SKIP_CHECKSUM_DOWNLOAD");
+    println!("cargo:rerun-if-env-changed={SKIP_CHECKSUM_DOWNLOAD_ENV}");
 
     // docs.rs does not need native LLVM setup.
     // https://docs.rs/about/builds#detecting-docsrs
-    if std::env::var_os("DOCS_RS").is_some() {
+    if std::env::var_os(DOCS_RS_ENV).is_some() {
         return;
     }
 
     // in xtask mode we skip the bundler installation altogether
-    if std::env::var_os("CARGO_FEATURE_XTASK").is_some() {
+    if std::env::var_os(CARGO_FEATURE_XTASK_ENV).is_some() {
         println!("cargo:warning=xtask mode enabled, skipping bundle installation.");
         return;
     }
 
-    if let Err(error) = bundle_cache() {
-        eprintln!("{error}");
-        std::process::exit(1);
-    }
+    let Err(error) = bundle_cache() else {
+        return;
+    };
+    eprintln!("{error:?}");
+    std::process::exit(1);
 }
 
-struct RollbackDir {
+/// Temporary staging directory removed automatically when dropped.
+struct StagingDir {
     path: PathBuf,
-    armed: bool,
 }
-impl RollbackDir {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
+
+impl StagingDir {
+    pub fn create_under(parent: &Path) -> AnyResult<Self> {
+        let path = parent.join(format!("{STAGING_DIR_PREFIX}{}", std::process::id()));
+        remove_dir_if_exists(&path)?;
+        create_dir_all(&path)
+            .with_context(|| format!("creating staging directory {}", path.display()))?;
+        Ok(Self { path })
     }
-    fn commit(mut self) {
-        self.armed = false;
-    }
-}
-impl Drop for RollbackDir {
-    fn drop(&mut self) {
-        if self.armed && self.path.exists() {
-            let _ = fs::remove_dir_all(&self.path);
-        }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 }
 
-fn curl_executable() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(system_root) = std::env::var_os("SystemRoot") {
-            let builtin = PathBuf::from(system_root).join("System32").join("curl.exe");
-            if builtin.is_file() {
-                return builtin;
-            }
-        }
-        PathBuf::from("curl.exe")
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
     }
-    #[cfg(not(windows))]
-    {
-        PathBuf::from("curl")
+}
+
+fn remove_dir_if_exists(path: &Path) -> AnyResult<()> {
+    if !path.exists() {
+        return Ok(());
     }
+    fs::remove_dir_all(path).with_context(|| format!("removing directory {}", path.display()))
+}
+
+fn ensure_parent_dir(path: &Path) -> AnyResult<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    create_dir_all(parent)?;
+    Ok(())
 }
 
 fn temp_download_path(dest: &Path) -> PathBuf {
     let mut name = dest
         .file_name()
         .map(OsString::from)
-        .unwrap_or_else(|| OsString::from("download"));
+        .unwrap_or_else(|| OsString::from(DEFAULT_DOWNLOAD_NAME));
     name.push(format!(".part.{}", std::process::id()));
     dest.with_file_name(name)
 }
 
-/// Download (overwriting) to a path using the system `curl` binary.
+/// Download (atomically replacing) to a path using the system `curl` binary.
 fn download_to_path(url: &str, dest: &Path) -> AnyResult<()> {
-    if let Some(parent) = dest.parent() {
-        create_dir_all(parent)?;
-    }
+    ensure_parent_dir(dest)?;
 
     let part = temp_download_path(dest);
-    let curl = curl_executable();
-    let output = Command::new(&curl)
-        .args(["--fail", "--silent", "--show-error", "--location", "--retry", "3"])
-        .arg("--output")
+    let runner = ToolRunner::new(CURL_UNIX_BIN, CURL_WINDOWS_BIN, CURL_NOT_FOUND_HINT);
+    let mut command = Command::new(runner.program());
+    command
+        .args(CURL_DOWNLOAD_ARGS)
+        .arg(CURL_OUTPUT_FLAG)
         .arg(&part)
-        .arg(url)
-        .output()
-        .map_err(|err| {
-            let _ = fs::remove_file(&part);
-            if err.kind() == std::io::ErrorKind::NotFound {
-                anyhow::anyhow!(
-                    "`{}` was not found in PATH; install `curl` or set {TRACEL_LLVM_PATH_ENV} to a pre-installed LLVM directory",
-                    curl.display()
-                )
-            } else {
-                anyhow::Error::new(err)
-                    .context(format!("failed to spawn `{}`", curl.display()))
-            }
-        })?;
-
-    if !output.status.success() {
+        .arg(url);
+    let action = format!("download `{url}`");
+    runner.run(&mut command, &action).inspect_err(|_| {
         let _ = fs::remove_file(&part);
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        if stderr.is_empty() {
-            bail!(
-                "`{}` failed for `{url}` (exit status: {})",
-                curl.display(),
-                output.status
-            );
-        }
-        bail!(
-            "`{}` failed for `{url}` (exit status: {}): {}",
-            curl.display(),
-            output.status,
-            stderr
-        );
-    }
+    })?;
 
-    if dest.exists() {
-        fs::remove_file(dest)?;
-    }
     fs::rename(&part, dest).with_context(|| {
         let _ = fs::remove_file(&part);
         format!("moving downloaded file to {}", dest.display())
@@ -141,18 +138,156 @@ fn download_to_path(url: &str, dest: &Path) -> AnyResult<()> {
     Ok(())
 }
 
-pub fn bundle_cache() -> AnyResult<()> {
-    // 0a) Explicit pre-installed LLVM directory override?
-    if let Some(custom_path) = std::env::var_os(TRACEL_LLVM_PATH_ENV).filter(|val| !val.is_empty())
-    {
-        let custom_path = PathBuf::from(custom_path);
-        if !custom_path.is_dir() {
-            bail!(
-                "{TRACEL_LLVM_PATH_ENV} does not point to an existing directory: {}",
-                custom_path.display()
-            );
-        }
+fn validate_custom_llvm_path(custom_path: &Path) -> AnyResult<()> {
+    if !custom_path.is_absolute() {
+        bail!(
+            "{TRACEL_LLVM_PATH_ENV} must be an absolute path: {}",
+            custom_path.display()
+        );
+    }
+    if !custom_path.is_dir() {
+        bail!(
+            "{TRACEL_LLVM_PATH_ENV} does not point to an existing directory: {}",
+            custom_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn ensure_sidecar(env: &Environment) -> AnyResult<Sidecar> {
+    let checksum_path = env.checksum_cache_path()?;
+    fetch_checksum_if_enabled(env, &checksum_path)?;
+    let sidecar_text = fs::read_to_string(&checksum_path)
+        .with_context(|| format!("reading {}", checksum_path.display()))?;
+    Sidecar::try_from_json(&sidecar_text).with_context(|| "parsing checksum sidecar JSON")
+}
+
+fn fetch_checksum_if_enabled(env: &Environment, checksum_path: &Path) -> AnyResult<()> {
+    if std::env::var_os(SKIP_CHECKSUM_DOWNLOAD_ENV).is_some() {
+        println!("cargo:warning={SKIP_CHECKSUM_DOWNLOAD_ENV} is set, skipping checksum download.");
         return Ok(());
+    }
+    download_to_path(&env.checksum_url(), checksum_path)
+        .with_context(|| format!("downloading {}", env.checksum_url()))
+}
+
+fn archive_matches_checksum(archive_path: &Path, expected_sha256: &str) -> AnyResult<bool> {
+    if !archive_path.exists() {
+        return Ok(false);
+    }
+    let local = build_support::checksums::sha256_file_hex(archive_path)?;
+    Ok(local == expected_sha256)
+}
+
+fn ensure_verified_archive(env: &Environment, expected_sha256: &str) -> AnyResult<PathBuf> {
+    let archive_path = env.artifact_cache_path()?;
+    if archive_matches_checksum(&archive_path, expected_sha256)? {
+        return Ok(archive_path);
+    }
+    download_to_path(&env.artifact_url(), &archive_path)
+        .with_context(|| format!("downloading {}", env.artifact_url()))?;
+    let actual = build_support::checksums::sha256_file_hex(&archive_path)?;
+    if actual != expected_sha256 {
+        bail!(
+            "Archive checksum mismatch after download.\n  expected: {expected_sha256}\n  got:      {actual}\nURL: {}",
+            env.artifact_url()
+        );
+    }
+    Ok(archive_path)
+}
+
+fn stage_and_install_bundle(
+    env: &Environment,
+    archive_path: &Path,
+    llvm_path: &Path,
+    sentinel: &Path,
+    expected_content_sha256: &str,
+) -> AnyResult<()> {
+    let parent = llvm_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Invalid llvm_path"))?;
+    let llvm_dir_name = llvm_path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("Invalid llvm_path"))?;
+    create_dir_all(parent)?;
+
+    let staging = StagingDir::create_under(parent)?;
+    build_support::archive::decompress_tar_xz_file_to(archive_path, staging.path())
+        .with_context(|| "extracting tar.xz bundle should succeed")?;
+
+    let extracted_dir = staging.path().join(llvm_dir_name);
+    if !extracted_dir.is_dir() {
+        bail!(
+            "Extraction completed but expected directory not found: {}",
+            extracted_dir.display()
+        );
+    }
+
+    let content = build_support::checksums::sha256_tree_content_hex(&extracted_dir)?;
+    if content != expected_content_sha256 {
+        bail!(
+            "Extracted content checksum mismatch.\n  expected: {expected_content_sha256}\n  got:      {content}\n\n\
+             Please re-run the build. If the issue persists, contact the repository admins."
+        );
+    }
+
+    let staged_sentinel = env.sentinel_path(&extracted_dir);
+    File::create(&staged_sentinel)
+        .with_context(|| format!("creating sentinel {}", staged_sentinel.display()))?;
+
+    install_staged_bundle(&extracted_dir, llvm_path, sentinel)
+}
+
+fn install_staged_bundle(extracted_dir: &Path, llvm_path: &Path, sentinel: &Path) -> AnyResult<()> {
+    if sentinel.exists() {
+        return Ok(());
+    }
+    match fs::rename(extracted_dir, llvm_path) {
+        Ok(()) => Ok(()),
+        Err(err) => retry_install_over_stale(err, extracted_dir, llvm_path, sentinel),
+    }
+}
+
+fn retry_install_over_stale(
+    first_err: std::io::Error,
+    extracted_dir: &Path,
+    llvm_path: &Path,
+    sentinel: &Path,
+) -> AnyResult<()> {
+    if sentinel.exists() {
+        return Ok(());
+    }
+    if !llvm_path.exists() {
+        return handle_install_rename_error(first_err, extracted_dir, llvm_path, sentinel);
+    }
+    remove_dir_if_exists(llvm_path)?;
+    match fs::rename(extracted_dir, llvm_path) {
+        Ok(()) => Ok(()),
+        Err(err) => handle_install_rename_error(err, extracted_dir, llvm_path, sentinel),
+    }
+}
+
+fn handle_install_rename_error(
+    err: std::io::Error,
+    extracted_dir: &Path,
+    llvm_path: &Path,
+    sentinel: &Path,
+) -> AnyResult<()> {
+    if sentinel.exists() {
+        return Ok(());
+    }
+    Err(err).with_context(|| {
+        format!(
+            "installing extracted bundle from {} to {}",
+            extracted_dir.display(),
+            llvm_path.display()
+        )
+    })
+}
+
+fn bundle_cache() -> AnyResult<()> {
+    if let Some(custom_path) = custom_llvm_path_override() {
+        return validate_custom_llvm_path(&custom_path);
     }
 
     let env = Environment::current();
@@ -161,95 +296,17 @@ pub fn bundle_cache() -> AnyResult<()> {
     let sentinel = env.sentinel_path(&llvm_path);
     println!("cargo:rerun-if-changed={}", sentinel.display());
 
-    // 0b) Already installed?
     if sentinel.exists() {
         return Ok(());
     }
 
-    // 1) Prepare installation
-    let parent = llvm_path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("Invalid llvm_path"))?;
-    create_dir_all(parent)?;
-    let rollback = RollbackDir::new(llvm_path.clone());
-
-    // 2) Download and parse checksums sidecar
-    let skip_download = std::env::var_os("TRACEL_LLVM_BUNDLER_SKIP_CHECKSUM_DOWNLOAD").is_some();
-
-    let checksum_path = env.checksum_cache_path()?;
-    if !skip_download {
-        download_to_path(&env.checksum_url(), &checksum_path)
-            .with_context(|| format!("downloading {}", env.checksum_url()))?;
-    } else {
-        println!(
-            "cargo:warning=TRACEL_LLVM_BUNDLER_SKIP_CHECKSUM_DOWNLOAD is set, skipping checksum download."
-        );
-    }
-
-    let sidecar_text = fs::read_to_string(&checksum_path)
-        .with_context(|| format!("reading {}", checksum_path.display()))?;
-    let sidecar = build_support::sidecar::parse_sidecar(&sidecar_text)
-        .with_context(|| "parsing checksum sidecar JSON")?;
-
-    // 3) Download bundle if required / verify archive checksum
-    let archive_path = env.artifact_cache_path()?;
-    if archive_path.exists() {
-        let local = build_support::checksums::sha256_file_hex(&archive_path)?;
-        if local != sidecar.archive_sha256 {
-            download_to_path(&env.artifact_url(), &archive_path)
-                .with_context(|| format!("re-downloading {}", env.artifact_url()))?;
-            let again = build_support::checksums::sha256_file_hex(&archive_path)?;
-            if again != sidecar.archive_sha256 {
-                bail!(
-                    "Archive checksum mismatch after re-download.\n  expected: {}\n  got:      {}\nURL: {}",
-                    sidecar.archive_sha256,
-                    again,
-                    env.artifact_url()
-                );
-            }
-        }
-    } else {
-        download_to_path(&env.artifact_url(), &archive_path)
-            .with_context(|| format!("downloading {}", env.artifact_url()))?;
-        let got = build_support::checksums::sha256_file_hex(&archive_path)?;
-        if got != sidecar.archive_sha256 {
-            bail!(
-                "Archive checksum mismatch after download.\n  expected: {}\n  got:      {}\nURL: {}",
-                sidecar.archive_sha256,
-                got,
-                env.artifact_url()
-            );
-        }
-    }
-
-    // 4) Extract bundle
-    build_support::archive::decompress_tar_xz_file_to(&archive_path, parent)
-        .with_context(|| "extracting tar.xz bundle should succeed")?;
-
-    if !llvm_path.exists() {
-        bail!(
-            "Extraction completed but expected directory not found: {}",
-            llvm_path.display()
-        );
-    }
-
-    // 5) Verify extracted content checksum on final destination folder
-    let content = build_support::checksums::sha256_tree_content_hex(&llvm_path)?;
-    if content != sidecar.content_sha256 {
-        bail!(
-            "Extracted content checksum mismatch.\n  expected: {}\n  got:      {}\n\n\
-             Please re-run the build. If the issue persists, contact the repository admins.",
-            sidecar.content_sha256,
-            content
-        );
-    }
-
-    // 6) Mark install complete
-    if !sentinel.exists() {
-        File::create(&sentinel)
-            .with_context(|| format!("creating sentinel {}", sentinel.display()))?;
-    }
-
-    rollback.commit();
-    Ok(())
+    let sidecar = ensure_sidecar(&env)?;
+    let archive_path = ensure_verified_archive(&env, &sidecar.archive_sha256)?;
+    stage_and_install_bundle(
+        &env,
+        &archive_path,
+        &llvm_path,
+        &sentinel,
+        &sidecar.content_sha256,
+    )
 }
