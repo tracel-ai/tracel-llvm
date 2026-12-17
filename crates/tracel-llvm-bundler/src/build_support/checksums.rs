@@ -21,13 +21,14 @@ const NEWLINE_BYTES: &[u8] = b"\n";
 ///
 /// # Assumptions
 ///
-/// - `path` refers to a readable file whose byte length fits within SHA-256's
-///   64-bit bit-length counter (fewer than `2^61` bytes).
+/// - The file's byte length fits within SHA-256's 64-bit bit-length counter
+///   (fewer than `2^61` bytes).
 ///
 /// # Guarantees
 ///
 /// - Streams the file in fixed-size chunks without loading the entire file into memory.
 /// - Returns a 64-character lowercase hexadecimal FIPS 180-4 SHA-256 digest.
+/// - Returns an error if the file cannot be opened or read.
 ///
 /// # Panics
 ///
@@ -37,15 +38,15 @@ pub fn sha256_file_hex(path: &Path) -> anyhow::Result<String> {
     let mut hasher = Sha256Hasher::new();
     let mut buf = vec![0u8; READ_BUFFER_BYTES];
     hasher.hash_reader(&mut file, &mut buf)?;
-    Ok(encode_hex(hasher.finalize()))
+    Ok(encode_hex(hasher.into_digest()))
 }
 
 /// Computes the stable lowercase hex SHA-256 content digest of all regular files under `root`.
 ///
 /// # Assumptions
 ///
-/// - `root` is a readable directory tree whose total hashed byte stream fits within
-///   SHA-256's 64-bit bit-length counter (fewer than `2^61` bytes).
+/// - The total hashed byte stream fits within SHA-256's 64-bit bit-length
+///   counter (fewer than `2^61` bytes).
 ///
 /// # Guarantees
 ///
@@ -53,6 +54,7 @@ pub fn sha256_file_hex(path: &Path) -> anyhow::Result<String> {
 ///   normalizes relative paths to forward slashes, and sorts them lexicographically.
 /// - Hashes each file as `<rel_path>\n<byte_len>\n<bytes>` using the file length
 ///   from the opened handle, returning a 64-character lowercase hexadecimal digest.
+/// - Returns an error if a directory or file under `root` cannot be read.
 ///
 /// # Panics
 ///
@@ -78,7 +80,7 @@ pub fn sha256_tree_content_hex(root: &Path) -> anyhow::Result<String> {
         hasher.hash_reader(&mut file, &mut buf)?;
     }
 
-    Ok(encode_hex(hasher.finalize()))
+    Ok(encode_hex(hasher.into_digest()))
 }
 
 fn collect_files(
@@ -156,13 +158,12 @@ impl Sha256Hasher {
             return;
         };
 
-        let mut chunks = remaining.chunks_exact(BLOCK_BYTES);
-        for chunk in chunks.by_ref() {
-            let block: &[u8; BLOCK_BYTES] = chunk.try_into().expect("chunk is 64 bytes");
+        let (blocks, remainder) = remaining.as_chunks::<BLOCK_BYTES>();
+        for block in blocks {
             self.compress(block);
         }
 
-        self.buffer_remainder(chunks.remainder());
+        self.buffer_remainder(remainder);
     }
 
     pub fn hash_reader<R: Read>(&mut self, reader: &mut R, buf: &mut [u8]) -> anyhow::Result<()> {
@@ -177,7 +178,7 @@ impl Sha256Hasher {
         }
     }
 
-    pub fn finalize(mut self) -> [u8; DIGEST_BYTES] {
+    pub fn into_digest(mut self) -> [u8; DIGEST_BYTES] {
         let total_bits = self
             .total_bytes
             .checked_mul(BITS_PER_BYTE_COUNT)
@@ -194,8 +195,13 @@ impl Sha256Hasher {
         self.compress(&block);
 
         let mut digest = [0u8; DIGEST_BYTES];
-        for (chunk, word) in digest.chunks_exact_mut(WORD_BYTES).zip(self.state) {
-            chunk.copy_from_slice(&word.to_be_bytes());
+        for (chunk, word) in digest
+            .as_chunks_mut::<WORD_BYTES>()
+            .0
+            .iter_mut()
+            .zip(self.state)
+        {
+            *chunk = word.to_be_bytes();
         }
         digest
     }
@@ -317,8 +323,8 @@ impl Sha256Hasher {
 
     fn compress(&mut self, block: &[u8; BLOCK_BYTES]) {
         let mut w = [0u32; 64];
-        for (i, chunk) in block.chunks_exact(WORD_BYTES).enumerate() {
-            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (i, chunk) in block.as_chunks::<WORD_BYTES>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*chunk);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -371,7 +377,7 @@ mod tests {
     fn sha256_hex(data: &[u8]) -> String {
         let mut hasher = Sha256Hasher::new();
         hasher.hash_bytes(data);
-        encode_hex(hasher.finalize())
+        encode_hex(hasher.into_digest())
     }
 
     #[test]
@@ -379,14 +385,6 @@ mod tests {
         assert_eq!(
             sha256_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-    }
-
-    #[test]
-    fn fips_180_4_abc() {
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
 
@@ -416,7 +414,7 @@ mod tests {
             hasher.hash_bytes(&chunk);
         }
         assert_eq!(
-            encode_hex(hasher.finalize()),
+            encode_hex(hasher.into_digest()),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
     }
@@ -430,7 +428,11 @@ mod tests {
             for chunk in data.chunks(step) {
                 hasher.hash_bytes(chunk);
             }
-            assert_eq!(encode_hex(hasher.finalize()), expected, "step={step}");
+            assert_eq!(encode_hex(hasher.into_digest()), expected, "step={step}");
         }
     }
 }
+
+#[cfg(test)]
+#[path = "checksums_tests.rs"]
+mod file_tests;

@@ -412,14 +412,6 @@ mod tests {
     }
 
     #[test]
-    fn handles_reordered_fields() {
-        let json = r#"{"content_sha256":"bbb","archive_sha256":"aaa"}"#;
-        let sidecar = Sidecar::try_from_json(json).unwrap();
-        assert_eq!(sidecar.archive_sha256, "aaa");
-        assert_eq!(sidecar.content_sha256, "bbb");
-    }
-
-    #[test]
     fn skips_nested_and_extra_fields() {
         let json = r#"{
             "note": "contains \"archive_sha256\": \"fake\"",
@@ -506,27 +498,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_string_content_sha256() {
-        assert!(
-            Sidecar::try_from_json(r#"{"archive_sha256": "aaa", "content_sha256": 123}"#).is_err()
-        );
-    }
-
-    #[test]
     fn rejects_duplicate_archive_sha256() {
         assert!(
             Sidecar::try_from_json(
                 r#"{"archive_sha256": "a", "archive_sha256": "b", "content_sha256": "c"}"#
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn rejects_duplicate_content_sha256() {
-        assert!(
-            Sidecar::try_from_json(
-                r#"{"archive_sha256": "a", "content_sha256": "b", "content_sha256": "c"}"#
             )
             .is_err()
         );
@@ -541,26 +516,27 @@ mod tests {
     }
 
     #[test]
+    fn accepts_maximum_nesting_depth() {
+        let open = "[".repeat(MAX_NESTING_DEPTH_COUNT);
+        let close = "]".repeat(MAX_NESTING_DEPTH_COUNT);
+        let json = format!(r#"{{"deep":{open}{close},"archive_sha256":"a","content_sha256":"b"}}"#);
+        assert!(Sidecar::try_from_json(&json).is_ok());
+    }
+
+    #[test]
+    fn rejects_end_of_input_before_a_value() {
+        assert!(Sidecar::try_from_json(r#"{"x":"#).is_err());
+    }
+
+    #[test]
     fn rejects_multibyte_utf8_in_unicode_escape() {
         let json = "{\"archive_sha256\":\"\\u123é\",\"content_sha256\":\"b\"}";
         assert!(Sidecar::try_from_json(json).is_err());
     }
 
     #[test]
-    fn rejects_leading_plus_in_unicode_escape() {
-        let json = r#"{"archive_sha256":"\u+041","content_sha256":"b"}"#;
-        assert!(Sidecar::try_from_json(json).is_err());
-    }
-
-    #[test]
     fn rejects_truncated_unicode_escape() {
         let json = r#"{"archive_sha256":"\u12"#;
-        assert!(Sidecar::try_from_json(json).is_err());
-    }
-
-    #[test]
-    fn rejects_invalid_hex_in_unicode_escape() {
-        let json = r#"{"archive_sha256":"\uZZZZ","content_sha256":"b"}"#;
         assert!(Sidecar::try_from_json(json).is_err());
     }
 

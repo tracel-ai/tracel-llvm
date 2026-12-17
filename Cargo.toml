@@ -7,7 +7,7 @@ resolver = "2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
-rust-version = "1.87"
+rust-version = "1.89"
 version = "23.1.0-4"
 
 [workspace.dependencies]
@@ -15,3 +15,4 @@ anyhow = "1.0.99"
 cc = "1.2"
 constcat = "0.6.1"
 dirs = { version = "6.0" }
+lzma-rs = "0.3.0"

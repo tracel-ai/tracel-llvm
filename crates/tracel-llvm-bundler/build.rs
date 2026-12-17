@@ -10,6 +10,9 @@ mod build_support {
     pub mod command {
         include!("src/build_support/command.rs");
     }
+    pub mod install {
+        include!("src/build_support/install.rs");
+    }
     pub mod sidecar {
         include!("src/build_support/sidecar.rs");
     }
@@ -17,6 +20,7 @@ mod build_support {
 
 use anyhow::{Context, Result, bail};
 use build_support::command::ToolRunner;
+use build_support::install::{InstallLock, StagingDir, install_staged};
 use build_support::sidecar::Sidecar;
 use std::fs::{File, create_dir_all};
 
@@ -26,7 +30,7 @@ const DOCS_RS_ENV: &str = "DOCS_RS";
 const CARGO_FEATURE_XTASK_ENV: &str = "CARGO_FEATURE_XTASK";
 const SKIP_CHECKSUM_DOWNLOAD_ENV: &str = "TRACEL_LLVM_BUNDLER_SKIP_CHECKSUM_DOWNLOAD";
 const DEFAULT_DOWNLOAD_NAME: &str = "download";
-const STAGING_DIR_PREFIX: &str = ".tracel-llvm-staging-";
+const PARTIAL_DOWNLOAD_SUFFIX: &str = ".part";
 const CURL_UNIX_BIN: &str = "curl";
 const CURL_WINDOWS_BIN: &str = "curl.exe";
 const CURL_NOT_FOUND_HINT: &str =
@@ -65,38 +69,6 @@ fn main() {
     std::process::exit(1);
 }
 
-/// Temporary staging directory removed automatically when dropped.
-struct StagingDir {
-    path: PathBuf,
-}
-
-impl StagingDir {
-    pub fn create_under(parent: &Path) -> AnyResult<Self> {
-        let path = parent.join(format!("{STAGING_DIR_PREFIX}{}", std::process::id()));
-        remove_dir_if_exists(&path)?;
-        create_dir_all(&path)
-            .with_context(|| format!("creating staging directory {}", path.display()))?;
-        Ok(Self { path })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for StagingDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn remove_dir_if_exists(path: &Path) -> AnyResult<()> {
-    if !path.exists() {
-        return Ok(());
-    }
-    fs::remove_dir_all(path).with_context(|| format!("removing directory {}", path.display()))
-}
-
 fn ensure_parent_dir(path: &Path) -> AnyResult<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
@@ -110,11 +82,13 @@ fn temp_download_path(dest: &Path) -> PathBuf {
         .file_name()
         .map(OsString::from)
         .unwrap_or_else(|| OsString::from(DEFAULT_DOWNLOAD_NAME));
-    name.push(format!(".part.{}", std::process::id()));
+    name.push(PARTIAL_DOWNLOAD_SUFFIX);
     dest.with_file_name(name)
 }
 
 /// Download (atomically replacing) to a path using the system `curl` binary.
+///
+/// The caller holds the `InstallLock`, so no other build writes the partial download.
 fn download_to_path(url: &str, dest: &Path) -> AnyResult<()> {
     ensure_parent_dir(dest)?;
 
@@ -182,6 +156,8 @@ fn archive_matches_checksum(archive_path: &Path, expected_sha256: &str) -> AnyRe
 fn ensure_verified_archive(env: &Environment, expected_sha256: &str) -> AnyResult<PathBuf> {
     let archive_path = env.artifact_cache_path()?;
     if archive_matches_checksum(&archive_path, expected_sha256)? {
+        // A partial download an interrupted build left behind is never resumed.
+        let _ = fs::remove_file(temp_download_path(&archive_path));
         return Ok(archive_path);
     }
     download_to_path(&env.artifact_url(), &archive_path)
@@ -200,18 +176,14 @@ fn stage_and_install_bundle(
     env: &Environment,
     archive_path: &Path,
     llvm_path: &Path,
-    sentinel: &Path,
     expected_content_sha256: &str,
+    lock: &InstallLock,
 ) -> AnyResult<()> {
-    let parent = llvm_path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("Invalid llvm_path"))?;
     let llvm_dir_name = llvm_path
         .file_name()
         .ok_or_else(|| anyhow::anyhow!("Invalid llvm_path"))?;
-    create_dir_all(parent)?;
 
-    let staging = StagingDir::create_under(parent)?;
+    let staging = StagingDir::create_for(llvm_path, lock)?;
     build_support::archive::decompress_tar_xz_file_to(archive_path, staging.path())
         .with_context(|| "extracting tar.xz bundle should succeed")?;
 
@@ -235,54 +207,7 @@ fn stage_and_install_bundle(
     File::create(&staged_sentinel)
         .with_context(|| format!("creating sentinel {}", staged_sentinel.display()))?;
 
-    install_staged_bundle(&extracted_dir, llvm_path, sentinel)
-}
-
-fn install_staged_bundle(extracted_dir: &Path, llvm_path: &Path, sentinel: &Path) -> AnyResult<()> {
-    if sentinel.exists() {
-        return Ok(());
-    }
-    match fs::rename(extracted_dir, llvm_path) {
-        Ok(()) => Ok(()),
-        Err(err) => retry_install_over_stale(err, extracted_dir, llvm_path, sentinel),
-    }
-}
-
-fn retry_install_over_stale(
-    first_err: std::io::Error,
-    extracted_dir: &Path,
-    llvm_path: &Path,
-    sentinel: &Path,
-) -> AnyResult<()> {
-    if sentinel.exists() {
-        return Ok(());
-    }
-    if !llvm_path.exists() {
-        return handle_install_rename_error(first_err, extracted_dir, llvm_path, sentinel);
-    }
-    remove_dir_if_exists(llvm_path)?;
-    match fs::rename(extracted_dir, llvm_path) {
-        Ok(()) => Ok(()),
-        Err(err) => handle_install_rename_error(err, extracted_dir, llvm_path, sentinel),
-    }
-}
-
-fn handle_install_rename_error(
-    err: std::io::Error,
-    extracted_dir: &Path,
-    llvm_path: &Path,
-    sentinel: &Path,
-) -> AnyResult<()> {
-    if sentinel.exists() {
-        return Ok(());
-    }
-    Err(err).with_context(|| {
-        format!(
-            "installing extracted bundle from {} to {}",
-            extracted_dir.display(),
-            llvm_path.display()
-        )
-    })
+    install_staged(&extracted_dir, llvm_path, lock)
 }
 
 fn bundle_cache() -> AnyResult<()> {
@@ -300,13 +225,19 @@ fn bundle_cache() -> AnyResult<()> {
         return Ok(());
     }
 
+    let lock = InstallLock::acquire(&llvm_path)?;
+    // Another build may have installed the bundle while this one waited.
+    if sentinel.exists() {
+        return Ok(());
+    }
+
     let sidecar = ensure_sidecar(&env)?;
     let archive_path = ensure_verified_archive(&env, &sidecar.archive_sha256)?;
     stage_and_install_bundle(
         &env,
         &archive_path,
         &llvm_path,
-        &sentinel,
         &sidecar.content_sha256,
+        &lock,
     )
 }

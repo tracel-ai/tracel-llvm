@@ -24,3 +24,9 @@ dirs.workspace = true
 anyhow.workspace = true
 constcat.workspace = true
 dirs.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+lzma-rs.workspace = true
+
+[dev-dependencies]
+lzma-rs.workspace = true

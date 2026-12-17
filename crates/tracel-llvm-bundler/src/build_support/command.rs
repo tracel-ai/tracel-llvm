@@ -1,7 +1,16 @@
+#[cfg(any(windows, test))]
+use std::{
+    io::Read,
+    process::{ChildStdin, Stdio},
+    thread,
+};
 use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+
+#[cfg(any(windows, test))]
+use anyhow::Context as _;
 
 /// Resolves and runs an external CLI tool, preferring Windows' `System32` binary when present.
 pub struct ToolRunner {
@@ -31,6 +40,47 @@ impl ToolRunner {
             .map_err(|err| self.format_spawn_error(err))?;
         if !output.status.success() {
             return Err(self.format_exit_error(action, output.status, &output.stderr));
+        }
+        Ok(())
+    }
+
+    /// Runs `command` while `feed` writes its standard input, then waits for it.
+    ///
+    /// # Guarantees
+    ///
+    /// - Closes the tool's standard input once `feed` returns, so the tool sees
+    ///   the end of its input.
+    /// - Returns `feed`'s error when `feed` fails, else an error when the tool
+    ///   exits with a non-zero status, with its standard error.
+    #[cfg(any(windows, test))]
+    pub fn run_feeding(
+        &self,
+        command: &mut Command,
+        action: &str,
+        feed: impl FnOnce(&mut ChildStdin) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| self.format_spawn_error(err))?;
+        let mut stderr = child.stderr.take().expect("stderr is piped");
+        let stderr_reader = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stderr.read_to_end(&mut bytes);
+            bytes
+        });
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        let fed = feed(&mut stdin);
+        drop(stdin);
+        let status = child
+            .wait()
+            .with_context(|| format!("waiting for `{}`", self.program.display()))?;
+        let stderr = stderr_reader.join().unwrap_or_default();
+        fed.with_context(|| format!("feeding `{}` to {action}", self.program.display()))?;
+        if !status.success() {
+            return Err(self.format_exit_error(action, status, &stderr));
         }
         Ok(())
     }
@@ -88,14 +138,6 @@ mod tests {
     const SAMPLE_HINT: &str = "install the sample tool";
 
     #[test]
-    fn format_spawn_error_uses_hint_on_not_found() {
-        let runner = ToolRunner::new("sample-tool", "sample-tool.exe", SAMPLE_HINT);
-        let err = runner.format_spawn_error(std::io::Error::from(std::io::ErrorKind::NotFound));
-        let msg = err.to_string();
-        assert!(msg.contains(SAMPLE_HINT));
-    }
-
-    #[test]
     fn format_spawn_error_reports_context_on_other_io_error() {
         let runner = ToolRunner::new("sample-tool", "sample-tool.exe", SAMPLE_HINT);
         let err =
@@ -131,5 +173,41 @@ mod tests {
         let mut command = Command::new(runner.program());
         let err = runner.run(&mut command, "run check").unwrap_err();
         assert!(err.to_string().contains(SAMPLE_HINT));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_reports_non_zero_exit() {
+        let runner = ToolRunner::new("false", "false.exe", SAMPLE_HINT);
+        let mut command = Command::new(runner.program());
+        let err = runner.run(&mut command, "fail").unwrap_err();
+        assert!(err.to_string().contains("failed to fail"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_feeding_passes_input_to_the_tool() {
+        use std::io::Write as _;
+
+        let runner = ToolRunner::new("grep", "grep.exe", SAMPLE_HINT);
+        let mut command = Command::new(runner.program());
+        command.arg("-q").arg("needle");
+        runner
+            .run_feeding(&mut command, "search", |stdin| {
+                stdin.write_all(b"hay needle hay\n")?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_feeding_reports_the_feed_error() {
+        let runner = ToolRunner::new("cat", "cat.exe", SAMPLE_HINT);
+        let mut command = Command::new(runner.program());
+        let err = runner
+            .run_feeding(&mut command, "copy", |_| Err(anyhow::anyhow!("bad input")))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("bad input"));
     }
 }
