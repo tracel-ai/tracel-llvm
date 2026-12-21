@@ -13,7 +13,7 @@ const TRACEL_LLVM_ARTIFACT_BASE_URL: &str =
 /// Environment variable overriding the bundled LLVM installation prefix.
 pub const TRACEL_LLVM_PATH_ENV: &str = "TRACEL_LLVM_PATH";
 pub const TRACEL_LLVM_VERSION: &str = "23.1.0";
-pub const TRACEL_LLVM_RELEASE_NUMBER: &str = "4";
+pub const TRACEL_LLVM_RELEASE_NUMBER: &str = "5";
 pub const TRACEL_LLVM_FULL_VERSION: &str =
     constcat::concat!(TRACEL_LLVM_VERSION, "-", TRACEL_LLVM_RELEASE_NUMBER);
 
